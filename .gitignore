@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+*.xlsx
+_test_*
+deploy.zip
+deploy_bundle.zip
+.DS_Store

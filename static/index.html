@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>补货表自动填充</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f0f2f5; min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+        .container { background: #fff; border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,0.08); padding: 32px; width: 600px; max-width: 95vw; }
+        h1 { font-size: 20px; margin-bottom: 8px; }
+        .subtitle { color: #888; font-size: 13px; margin-bottom: 20px; }
+        .drop-zone { border: 2px dashed #d9d9d9; border-radius: 6px; padding: 40px 20px; text-align: center; cursor: pointer; transition: all .3s; margin-bottom: 16px; }
+        .drop-zone:hover, .drop-zone.active { border-color: #1677ff; background: #f0f5ff; }
+        .drop-zone .icon { font-size: 36px; margin-bottom: 8px; }
+        .drop-zone p { color: #666; font-size: 14px; }
+        .drop-zone .hint { color: #999; font-size: 12px; margin-top: 4px; }
+        #file-name { color: #1677ff; font-weight: 500; margin: 8px 0; display: none; }
+        .btn { display: inline-block; padding: 10px 24px; border: none; border-radius: 6px; font-size: 15px; cursor: pointer; transition: all .2s; }
+        .btn-primary { background: #1677ff; color: #fff; margin-right: 8px; }
+        .btn-primary:hover:not(:disabled) { background: #4096ff; }
+        .btn-primary:disabled { background: #bae0ff; cursor: not-allowed; }
+        .btn-default { background: #fff; color: #333; border: 1px solid #d9d9d9; }
+        .btn-default:hover { border-color: #1677ff; color: #1677ff; }
+        .actions { text-align: center; margin-top: 8px; }
+        .info { background: #e6f4ff; border: 1px solid #91caff; border-radius: 6px; padding: 12px 16px; margin-bottom: 16px; font-size: 13px; color: #0958d9; }
+        .info code { background: #fff; padding: 1px 5px; border-radius: 3px; }
+        .error { background: #fff2f0; border: 1px solid #ffccc7; border-radius: 6px; padding: 12px; margin-top: 12px; color: #cf1322; font-size: 13px; display: none; }
+        .loading { display: none; text-align: center; padding: 16px; color: #1677ff; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>补货表自动填充</h1>
+    <p class="subtitle">上传 Excel，自动调用领星 API 填充 D-P 列</p>
+
+    <div class="info">
+        上传前请确保 Sheet1 的 <code>A</code> <code>B</code> <code>C</code> <code>F</code> 列已填写。<br>
+        系统将填充 <code>D-P</code>（及 <code>K</code> 在途）；<code>Q-X</code> 保留您模板里的公式（如安全库存、补货量）。下载后用 WPS/Excel 打开，若数字空白请按 <code>F9</code> 重算；若有黄色「更新链接」提示请点更新。
+    </div>
+
+    <div class="drop-zone" id="drop-zone">
+        <div class="icon">📁</div>
+        <p>点击或拖拽 Excel 文件到此处</p>
+        <p class="hint">支持 .xlsx / .xls</p>
+    </div>
+    <div id="file-name"></div>
+    <input type="file" id="file-input" accept=".xlsx,.xls" style="display:none">
+
+    <div class="actions">
+        <button class="btn btn-primary" id="btn-submit" disabled>开始填充</button>
+        <button class="btn btn-default" id="btn-clear" disabled>清除</button>
+    </div>
+
+    <div class="loading" id="loading">⏳ 正在调用领星 API 填充数据，约 1～3 分钟，请勿关闭页面…</div>
+    <div class="error" id="error"></div>
+</div>
+
+<script>
+const dropZone = document.getElementById('drop-zone');
+const fileInput = document.getElementById('file-input');
+const fileName = document.getElementById('file-name');
+const btnSubmit = document.getElementById('btn-submit');
+const btnClear = document.getElementById('btn-clear');
+const loading = document.getElementById('loading');
+const error = document.getElementById('error');
+let selectedFile = null;
+
+dropZone.addEventListener('click', () => fileInput.click());
+dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('active'); });
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('active'));
+dropZone.addEventListener('drop', e => {
+    e.preventDefault();
+    dropZone.classList.remove('active');
+    handleFile(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener('change', () => handleFile(fileInput.files[0]));
+
+function handleFile(file) {
+    if (!file) return;
+    if (!file.name.match(/\.xlsx?$/i)) {
+        showError('请上传 .xlsx 或 .xls 文件');
+        return;
+    }
+    selectedFile = file;
+    fileName.textContent = '已选择: ' + file.name;
+    fileName.style.display = 'block';
+    btnSubmit.disabled = false;
+    btnClear.disabled = false;
+    error.style.display = 'none';
+}
+
+btnClear.addEventListener('click', () => {
+    selectedFile = null;
+    fileName.style.display = 'none';
+    btnSubmit.disabled = true;
+    btnClear.disabled = true;
+    fileInput.value = '';
+    loading.style.display = 'none';
+    error.style.display = 'none';
+});
+
+function sleep(ms) {
+    return new Promise(r => setTimeout(r, ms));
+}
+
+function networkErrorHint(err) {
+    const msg = (err && err.message) || '';
+    if (msg === 'Failed to fetch' || err instanceof TypeError) {
+        return '无法连接服务器（Failed to fetch）。请检查：① 地址 http://8.137.177.25:8000 能否打开；'
+            + '② 关闭或绕过 Clash 等代理（把 8.137.177.25 设为直连）；③ 勿在填充过程中切换网络。';
+    }
+    return msg || '填充失败';
+}
+
+async function pollJob(jobId) {
+    for (let i = 0; i < 300; i++) {
+        const st = await fetch('/api/fill/status/' + jobId);
+        const data = await st.json().catch(() => ({}));
+        if (!st.ok) {
+            throw new Error(data.error || ('查询状态失败 HTTP ' + st.status));
+        }
+        if (data.status === 'done') return;
+        if (data.status === 'error') {
+            throw new Error(data.error || '填充失败');
+        }
+        loading.textContent = '⏳ 正在填充（已等待 ' + Math.round((i + 1) * 2) + ' 秒）… 约需 1～3 分钟';
+        await sleep(2000);
+    }
+    throw new Error('处理超时（超过 10 分钟），请稍后重试');
+}
+
+btnSubmit.addEventListener('click', async () => {
+    if (!selectedFile) return;
+    btnSubmit.disabled = true;
+    loading.style.display = 'block';
+    loading.textContent = '⏳ 正在上传文件…';
+    error.style.display = 'none';
+
+    try {
+        const form = new FormData();
+        form.append('file', selectedFile);
+        const startResp = await fetch('/api/fill/start', { method: 'POST', body: form });
+        const startData = await startResp.json().catch(() => ({}));
+        if (!startResp.ok || !startData.job_id) {
+            throw new Error(startData.error || ('上传失败 HTTP ' + startResp.status));
+        }
+
+        await pollJob(startData.job_id);
+
+        const dlResp = await fetch('/api/fill/download/' + startData.job_id);
+        if (!dlResp.ok) {
+            const errData = await dlResp.json().catch(() => ({}));
+            throw new Error(errData.error || ('下载结果失败 HTTP ' + dlResp.status));
+        }
+        const blob = await dlResp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = selectedFile.name.replace(/\.xlsx?$/i, '_filled.xlsx');
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+    } catch (e) {
+        showError(networkErrorHint(e));
+    } finally {
+        btnSubmit.disabled = false;
+        loading.style.display = 'none';
+        loading.textContent = '⏳ 正在调用领星 API 填充数据，约 1～3 分钟，请勿关闭页面…';
+    }
+});
+
+function showError(msg) {
+    error.textContent = '错误: ' + msg;
+    error.style.display = 'block';
+}
+</script>
+</body>
+</html>
