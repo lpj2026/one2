@@ -37,6 +37,7 @@ EXPLICIT_WIDS = [
     if w.strip().isdigit()
 ]
 
+PROFIT_CURRENCY = os.getenv("LINGXING_PROFIT_CURRENCY", "").strip()
 MSKU_BATCH = int(os.getenv("LINGXING_MSKU_BATCH", "100"))
 SKU_BATCH = int(os.getenv("LINGXING_SKU_BATCH", "50"))
 INVENTORY_PAGE_SIZE = int(os.getenv("LINGXING_INVENTORY_PAGE_SIZE", "800"))
@@ -397,18 +398,21 @@ async def get_order_profit(client, sid_list, msku_list, start_date, end_date):
         items = []
         offset = 0
         while True:
+            body = {
+                "sids": sid_list,
+                "searchField": "seller_sku",
+                "searchValue": batch,
+                "startDate": start_date,
+                "endDate": end_date,
+                "offset": offset,
+                "length": 5000,
+            }
+            if PROFIT_CURRENCY:
+                body["currencyCode"] = PROFIT_CURRENCY
             data = await _api_post(
                 client,
                 "/basicOpen/finance/mreport/OrderProfit",
-                {
-                    "sids": sid_list,
-                    "searchField": "seller_sku",
-                    "searchValue": batch,
-                    "startDate": start_date,
-                    "endDate": end_date,
-                    "offset": offset,
-                    "length": 5000,
-                },
+                body,
             )
             page = data.get("data", [])
             if not page:

@@ -257,5 +257,5 @@ async def fill(file: UploadFile = File(...)):
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "8000"))
-    reload = os.getenv("UVICORN_RELOAD", "1").strip() not in ("0", "false", "no")
+    reload = os.getenv("UVICORN_RELOAD", "0").strip() not in ("0", "false", "no")
     uvicorn.run("app:app", host="0.0.0.0", port=port, reload=reload)

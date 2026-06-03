@@ -8,8 +8,6 @@ from datetime import date, timedelta
 
 from openpyxl import load_workbook
 from openpyxl.cell.cell import MergedCell
-from openpyxl.formula.translate import Translator
-from openpyxl.utils import get_column_letter
 
 from .lingxing_client import (
     make_client,
@@ -22,87 +20,99 @@ from .lingxing_client import (
 
 logger = logging.getLogger(__name__)
 ERROR_MARKER = "#ERROR"
-FORMULA_LEAD_DAYS = int(os.getenv("FORMULA_LEAD_DAYS", "30"))
-# 模板 Q-X 列通常自带公式，中间列填好后由 Excel 重算；仅无公式的模板才需下面两项
-FORMULA_IN_DATA_ROWS = os.getenv("FORMULA_IN_DATA_ROWS", "0").strip() in ("1", "true", "yes")
-WRITE_QX_VALUES = os.getenv("WRITE_QX_VALUES", "0").strip() in ("1", "true", "yes")
 
-# 列号默认值（未识别表头时）
-DEFAULT_COLS = {
-    "a_msku": 1,
-    "b_sku": 2,
-    "d_profit": 4,
-    "e_refund": 5,
-    "g_purchase": 7,
-    "h_domestic": 8,
-    "i_pending": 9,
-    "j_sell": 10,
-    "k_transit": 11,
-    "l_total": 12,
-    "m7": 13,
-    "n14": 14,
-    "o30": 15,
-    "p60": 16,
-    "q": 17,
-    "r": 18,
-    "s": 19,
-    "t": 20,
-    "u": 21,
-    "v": 22,
-    "w": 23,
-    "x": 24,
-}
+# 仅填充领星 API / 派生数据列；公式列（Q-X 等）一律不写入
+LINGXING_FILL_KEYS = (
+    "d_profit",
+    "ad_rate",
+    "e_refund",
+    "g_purchase",
+    "h_domestic",
+    "i_pending",
+    "j_fba_stock",
+    "k_fba_transit",
+    "l_total",
+    "m7",
+    "n14",
+    "o30",
+    "p60",
+)
 
 HEADER_RULES = [
     ("a_msku", ("seller",), ()),
     ("b_sku", ("仓库",), ("seller",)),
-    ("d_profit", ("利润率", "30"), ()),
-    ("e_refund", ("退款",), ()),
-    ("g_purchase", ("已采购", "待到货"), ()),
+    ("ad_rate", ("广告", "费率"), ()),
+    ("e_refund", ("90", "退款"), ()),
+    ("g_purchase", ("已采购",), ("国内仓", "退款")),
     ("h_domestic", ("国内仓",), ()),
     ("i_pending", ("待出库",), ()),
-    ("j_sell", ("在售", "可售"), ()),
-    ("k_transit", ("在途",), ()),
+    ("j_fba_stock", ("fba", "在库"), ("在途", "总库存")),
+    ("j_fba_stock", ("在售", "可售"), ("在途", "总库存")),
+    ("k_fba_transit", ("fba", "在途"), ("总库存", "在库")),
+    ("k_fba_transit", ("在途",), ("总库存", "在库", "fba")),
     ("l_total", ("总库存",), ()),
     ("p60", ("60", "销量"), ()),
     ("o30", ("30", "销量"), ()),
     ("n14", ("14", "销量"), ()),
     ("m7", ("7天",), ()),
-    ("q", ("14天", "平均"), ()),
-    ("r", ("30天", "平均"), ()),
-    ("s", ("60天", "平均"), ()),
-    ("t", ("安全库存",), ()),
-    ("u", ("平均月", "销量"), ()),
-    ("v", ("补货量",), ()),
-    ("w", ("补货时间",), ()),
-    ("x", ("发货量",), ()),
+]
+
+# 用户只上传 A/B 两列时，在右侧追加领星数据列（不含公式列）
+APPEND_LINGXING_HEADERS = [
+    ("d_profit", "近30天利润率"),
+    ("ad_rate", "广告费率"),
+    ("e_refund", "近90天退款率"),
+    ("g_purchase", "已采购数量"),
+    ("h_domestic", "国内仓数量"),
+    ("i_pending", "待出库"),
+    ("j_fba_stock", "FBA在库"),
+    ("k_fba_transit", "FBA在途"),
+    ("l_total", "总库存"),
+    ("m7", "7天销量"),
+    ("n14", "14天销量"),
+    ("o30", "30天销量"),
+    ("p60", "60天销量"),
 ]
 
 
 async def fill_excel(file_path):
-    wb = load_workbook(file_path, data_only=False)
-    wb_vals = load_workbook(file_path, data_only=True)
+    try:
+        wb = load_workbook(file_path, data_only=False)
+        wb_vals = load_workbook(file_path, data_only=True)
+    except Exception as e:
+        raise ValueError(
+            "无法读取 Excel 文件，请上传 .xlsx 格式且未损坏的工作簿: {}".format(e)
+        ) from e
+
     ws = _get_sheet(wb)
     ws_vals = _get_sheet(wb_vals)
-    cols = _detect_columns(ws)
+    cols, found = _detect_columns(ws)
+    cols, found = _ensure_lingxing_columns(ws, cols, found)
+    active = {k: cols[k] for k in LINGXING_FILL_KEYS if k in found}
+    data_start = _find_first_data_row(ws, cols)
 
-    rows = _collect_rows(ws, ws_vals, cols)
+    rows = _collect_rows(ws, ws_vals, cols, data_start)
     if not rows:
-        raise ValueError("Sheet1 无有效数据（A 列 Seller SKU 为空）")
+        raise ValueError(
+            "未找到有效 Seller SKU。请在 A 列（或表头为 Seller SKU 的列）从第 {} 行起填写 MSKU".format(
+                data_start
+            )
+        )
 
     msku_list = list({r["msku"] for r in rows})
     sku_list = list({r["sku"] for r in rows if r["sku"]})
     logger.info(
-        "rows=%s msku=%s sku=%s cols[i]=%s",
+        "rows=%s msku=%s sku=%s active_cols=%s",
         len(rows),
         len(msku_list),
         len(sku_list),
-        cols["i_pending"],
+        sorted(active.keys()),
     )
 
     today = date.today()
-    d30 = (today - timedelta(days=30)).isoformat()
-    d90 = (today - timedelta(days=90)).isoformat()
+    # 与领星「最近30/90天」一致：含今天共 N 天 → 起始日 = today-(N-1)
+    d30 = (today - timedelta(days=29)).isoformat()
+    d90 = (today - timedelta(days=89)).isoformat()
     today_str = today.isoformat()
 
     # 全程共用一个 HTTP 客户端，且内部 API 全部串行，避免 py36+httpx0.22 在 gather+aclose 时关闭连接池
@@ -127,7 +137,7 @@ async def fill_excel(file_path):
         await client.aclose()
 
     restock_map = _index_restock(restock_items)
-    profit30_map = _index_profit(profit30_items)
+    profit30_map, ad_rate30_map = _index_order_profit_30d(profit30_items)
     profit90_map = _index_profit_refund(profit90_items)
     inventory_map = _index_inventory(inventory_items)
 
@@ -136,41 +146,51 @@ async def fill_excel(file_path):
         rn = row["row"]
         msku, sku = row["msku"], row["sku"]
         r = restock_map.get(msku)
-        p30 = profit30_map.get(msku)
-        p90 = profit90_map.get(msku)
+        p30 = _profit_map_get(profit30_map, msku)
+        p90 = _profit_map_get(profit90_map, msku)
         inv = _lookup_inventory(inventory_map, sku)
 
-        _set_rate_cell(ws, rn, cols["d_profit"], p30)
-        _set_rate_cell(ws, rn, cols["e_refund"], p90)
-        _write_inventory(ws, rn, cols, inv)
+        if "d_profit" in active:
+            _set_rate_cell(ws, rn, cols["d_profit"], p30)
+        if "ad_rate" in active:
+            _set_rate_cell(ws, rn, cols["ad_rate"], _profit_map_get(ad_rate30_map, msku))
+        if "e_refund" in active:
+            _set_rate_cell(ws, rn, cols["e_refund"], p90)
+        _write_inventory(ws, rn, cols, active, inv)
 
         if r:
             j_val = r["j"]
+            k_val = r["k"]
             l_val = r["l"]
-            _set_number(ws, rn, cols["j_sell"], j_val)
-            _set_number(ws, rn, cols["k_transit"], l_val - j_val)
-            _set_number(ws, rn, cols["l_total"], l_val)
-            _set_number(ws, rn, cols["m7"], r["m"])
-            _set_number(ws, rn, cols["n14"], r["n"])
-            _set_number(ws, rn, cols["o30"], r["o"])
-            _set_number(ws, rn, cols["p60"], r["p"])
+            if "j_fba_stock" in active:
+                _set_number(ws, rn, cols["j_fba_stock"], j_val)
+            if "k_fba_transit" in active:
+                _set_number(ws, rn, cols["k_fba_transit"], k_val)
+            if "l_total" in active:
+                _set_number(ws, rn, cols["l_total"], l_val)
+            if "m7" in active:
+                _set_number(ws, rn, cols["m7"], r["m"])
+            if "n14" in active:
+                _set_number(ws, rn, cols["n14"], r["n"])
+            if "o30" in active:
+                _set_number(ws, rn, cols["o30"], r["o"])
+            if "p60" in active:
+                _set_number(ws, rn, cols["p60"], r["p"])
         else:
-            for key in ("j_sell", "k_transit", "l_total", "m7", "n14", "o30", "p60"):
-                _set_text(ws, rn, cols[key], ERROR_MARKER)
+            for key in (
+                "j_fba_stock",
+                "k_fba_transit",
+                "l_total",
+                "m7",
+                "n14",
+                "o30",
+                "p60",
+            ):
+                if key in active:
+                    _set_number(ws, rn, cols[key], 0)
 
         if not r or p30 is None or p90 is None:
             errors += 1
-
-        if FORMULA_IN_DATA_ROWS:
-            for col, formula in _builtin_formulas(rn, cols).items():
-                _resolve_cell(ws, rn, col).value = formula
-        elif WRITE_QX_VALUES:
-            _apply_row_values(ws, rn, cols)
-
-    if FORMULA_IN_DATA_ROWS or WRITE_QX_VALUES:
-        _write_formula_template_row(ws, cols)
-    else:
-        _ensure_qx_formulas(ws, rows, cols)
 
     if wb.calculation is not None:
         wb.calculation.fullCalcOnLoad = True
@@ -201,14 +221,22 @@ def _norm_header(text):
 
 
 def _detect_columns(ws):
-    cols = dict(DEFAULT_COLS)
+    """按第 1 行表头识别 A/B 与领星数据列；不识别公式列。"""
+    cols = {}
     found = set()
-    for col in range(1, min(ws.max_column, 40) + 1):
+    max_col = max(ws.max_column or 2, 2)
+    scan_to = max(max_col, 40)
+
+    for col in range(1, scan_to + 1):
         raw = ws.cell(row=1, column=col).value
         if raw is None:
             continue
         h = _norm_header(raw)
         if not h:
+            continue
+        if "d_profit" not in found and ("利润率" in h or "毛利" in h) and "退款" not in h:
+            cols["d_profit"] = col
+            found.add("d_profit")
             continue
         for key, must, avoid in HEADER_RULES:
             if key in found:
@@ -219,8 +247,66 @@ def _detect_columns(ws):
                 cols[key] = col
                 found.add(key)
                 break
-    logger.info("column map: %s", {k: cols[k] for k in sorted(cols) if k in DEFAULT_COLS})
-    return cols
+
+    cols.setdefault("a_msku", 1)
+    cols.setdefault("b_sku", 2)
+
+    logger.info(
+        "column map: a=%s b=%s lingxing=%s",
+        cols["a_msku"],
+        cols["b_sku"],
+        {k: cols[k] for k in LINGXING_FILL_KEYS if k in found},
+    )
+    return cols, found
+
+
+def _last_nonempty_col(ws, max_scan=80):
+    """按实际有内容的列计算末列，避免 openpyxl 虚高的 max_column。"""
+    last = 1
+    for col in range(1, max_scan + 1):
+        for rn in range(1, min(ws.max_row or 1, 200) + 1):
+            v = ws.cell(row=rn, column=col).value
+            if v is not None and str(v).strip():
+                last = max(last, col)
+                break
+    return last
+
+
+def _ensure_lingxing_columns(ws, cols, found):
+    """表内无领星数据表头时，在最后一列后追加标准数据列（不写公式列）。"""
+    if any(k in found for k in LINGXING_FILL_KEYS):
+        return cols, found
+    start_col = max(_last_nonempty_col(ws), cols["a_msku"], cols["b_sku"]) + 1
+    for offset, (key, title) in enumerate(APPEND_LINGXING_HEADERS):
+        col = start_col + offset
+        ws.cell(row=1, column=col, value=title)
+        cols[key] = col
+        found.add(key)
+    logger.info("appended lingxing columns from col %s", start_col)
+    return cols, found
+
+
+def _looks_like_msku(text):
+    t = (text or "").strip()
+    if len(t) < 3:
+        return False
+    if t.startswith("="):
+        return False
+    low = t.lower()
+    if low in ("seller sku", "msku", "sku", "none"):
+        return False
+    return True
+
+
+def _find_first_data_row(ws, cols):
+    """有表头则从第 2 行起读数据；否则从第 1 行。"""
+    col_a = cols["a_msku"]
+    h1 = _norm_header(ws.cell(row=1, column=col_a).value)
+    if h1 and ("seller" in h1 or h1 == "msku"):
+        return 2
+    if _looks_like_msku(_cell_value(ws, 1, col_a)):
+        return 1
+    return 2
 
 
 def _cell_value(ws, row, col):
@@ -232,21 +318,22 @@ def _cell_value(ws, row, col):
     return str(val).strip()
 
 
-def _collect_rows(ws, ws_vals, cols):
+def _collect_rows(ws, ws_vals, cols, start_row=2):
     rows = []
-    max_row = max(ws.max_row or 2, ws_vals.max_row or 2)
+    max_row = max(ws.max_row or start_row, ws_vals.max_row or start_row)
     col_a, col_b = cols["a_msku"], cols["b_sku"]
 
-    for rn in range(2, max_row + 1):
+    for rn in range(start_row, max_row + 1):
         a = _cell_value(ws_vals, rn, col_a)
         if not a or a.startswith("=") or a.lower() == "none":
             a = _cell_value(ws, rn, col_a)
-        if not a or a.startswith("="):
+        if not _looks_like_msku(a):
             continue
         b = _cell_value(ws_vals, rn, col_b)
         if b.startswith("="):
             b = _cell_value(ws, rn, col_b)
-        rows.append({"row": rn, "msku": a, "sku": b})
+        # 仓库 SKU 可空：库存接口用 B，空则回退为 MSKU
+        rows.append({"row": rn, "msku": a, "sku": (b or a).strip()})
     return rows
 
 
@@ -259,159 +346,46 @@ def _resolve_cell(ws, row, col):
     return cell
 
 
+def _cell_has_formula(ws, row, col):
+    v = _resolve_cell(ws, row, col).value
+    return isinstance(v, str) and v.strip().startswith("=")
+
+
 def _set_number(ws, row, col, value):
+    if _cell_has_formula(ws, row, col):
+        return
     cell = _resolve_cell(ws, row, col)
     cell.value = value
     cell.number_format = "0"
 
 
 def _set_text(ws, row, col, value):
+    if _cell_has_formula(ws, row, col):
+        return
     cell = _resolve_cell(ws, row, col)
     cell.value = value
 
 
 def _set_rate_cell(ws, row, col, rate):
+    if _cell_has_formula(ws, row, col):
+        return
     cell = _resolve_cell(ws, row, col)
-    if rate is None:
-        cell.value = ERROR_MARKER
-        cell.number_format = "General"
-    else:
-        cell.value = rate
-        cell.number_format = "0.00%"
+    # 领星无销量/无数据时多为 0%，不写 #ERROR 以免与 Excel 公式错误混淆
+    cell.value = 0 if rate is None else rate
+    cell.number_format = "0.00%"
 
 
-def _write_inventory(ws, row, cols, inv):
+def _write_inventory(ws, row, cols, active, inv):
     if inv:
         g, h, i = inv
     else:
         g, h, i = 0, 0, 0
-    _set_number(ws, row, cols["g_purchase"], g)
-    _set_number(ws, row, cols["h_domestic"], h)
-    _set_number(ws, row, cols["i_pending"], i)
-
-
-def _col_letter(col):
-    return get_column_letter(col)
-
-
-def _builtin_formulas(row, cols):
-    r = row
-    c = cols
-    d = FORMULA_LEAD_DAYS
-    N, O, P = _col_letter(c["n14"]), _col_letter(c["o30"]), _col_letter(c["p60"])
-    R, U, H, G, T, L, I, J, V = (
-        _col_letter(c["r"]),
-        _col_letter(c["u"]),
-        _col_letter(c["h_domestic"]),
-        _col_letter(c["g_purchase"]),
-        _col_letter(c["t"]),
-        _col_letter(c["l_total"]),
-        _col_letter(c["i_pending"]),
-        _col_letter(c["j_sell"]),
-        _col_letter(c["v"]),
-    )
-    Q, S = _col_letter(c["q"]), _col_letter(c["s"])
-    return {
-        c["q"]: "=IFERROR({}{}/14,0)".format(N, r),
-        c["r"]: "=IFERROR({}{}/30,0)".format(O, r),
-        c["s"]: "=IFERROR({}{}/60,0)".format(P, r),
-        c["t"]: "={}{}*{}".format(R, r, d),
-        c["u"]: "={}{}".format(O, r),
-        c["v"]: "={}{}-{}{}-{}{}+({}{}-{}{})-{}{}".format(
-            U, r, H, r, G, r, T, r, L, r, I, r
-        ),
-        c["w"]: '=IF({}{}>0,({}{}-{}{})/{}{},"")'.format(R, r, J, r, V, r, R, r),
-        c["x"]: "={}{}-{}{}".format(T, r, L, r),
-    }
-
-
-def _ensure_qx_formulas(ws, rows, cols, template_row=2):
-    """保留模板 Q-X 公式；缺失时从第 2 行模板按行号平移复制（兼容 WPS 打开）。"""
-    qx_keys = ("q", "r", "s", "t", "u", "v", "w", "x")
-    templates = {}
-    for key in qx_keys:
-        col = cols[key]
-        tv = _resolve_cell(ws, template_row, col).value
-        if isinstance(tv, str) and tv.startswith("="):
-            templates[key] = (col, tv, get_column_letter(col) + str(template_row))
-
-    for row in rows:
-        rn = row["row"]
-        row_delta = rn - template_row
-        for key in qx_keys:
-            col = cols[key]
-            cell = _resolve_cell(ws, rn, col)
-            cur = cell.value
-            if isinstance(cur, str) and cur.startswith("="):
-                cell.value = cur
-                continue
-            tpl = templates.get(key)
-            if not tpl:
-                continue
-            _, tformula, origin = tpl
-            if row_delta == 0:
-                cell.value = tformula
-            else:
-                cell.value = Translator(
-                    tformula, origin=origin
-                ).translate_formula(row_delta=row_delta, col_delta=0)
-
-
-def _write_formula_template_row(ws, cols, template_row=2):
-    """在第 2 行写入 Q-X 公式模板（仅本 Sheet 引用，无外部链接）。"""
-    for col, formula in _builtin_formulas(template_row, cols).items():
-        cell = _resolve_cell(ws, template_row, col)
-        cell.value = formula
-
-
-def _num_at(ws, row, col):
-    v = _resolve_cell(ws, row, col).value
-    if v is None or v == "" or v == ERROR_MARKER:
-        return 0.0
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _calc_derived(ws, row, cols):
-    n = _num_at(ws, row, cols["n14"])
-    o = _num_at(ws, row, cols["o30"])
-    p = _num_at(ws, row, cols["p60"])
-    q = n / 14 if n else 0
-    r = o / 30 if o else 0
-    s = p / 60 if p else 0
-    t = r * FORMULA_LEAD_DAYS
-    u = o
-    h = _num_at(ws, row, cols["h_domestic"])
-    g = _num_at(ws, row, cols["g_purchase"])
-    i = _num_at(ws, row, cols["i_pending"])
-    l_ = _num_at(ws, row, cols["l_total"])
-    j = _num_at(ws, row, cols["j_sell"])
-    v = u - h - g + (t - l_) - i
-    w = (j - v) / r if r > 0 else None
-    x = t - l_
-    return {
-        cols["q"]: round(q, 4),
-        cols["r"]: round(r, 4),
-        cols["s"]: round(s, 4),
-        cols["t"]: round(t, 2),
-        cols["u"]: round(u, 2),
-        cols["v"]: round(v, 2),
-        cols["w"]: round(w, 4) if w is not None else None,
-        cols["x"]: round(x, 2),
-    }
-
-
-def _apply_row_values(ws, row, cols):
-    """按公式逻辑算出 Q-X 数值并写入（避免外部链接公式在 WPS 显示空白）。"""
-    for col, val in _calc_derived(ws, row, cols).items():
-        cell = _resolve_cell(ws, row, col)
-        if val is None:
-            cell.value = None
-        else:
-            cell.value = val
-            cell.number_format = "0.####"
+    if "g_purchase" in active:
+        _set_number(ws, row, cols["g_purchase"], g)
+    if "h_domestic" in active:
+        _set_number(ws, row, cols["h_domestic"], h)
+    if "i_pending" in active:
+        _set_number(ws, row, cols["i_pending"], i)
 
 
 def _sku_key(sku):
@@ -433,11 +407,42 @@ def _to_num(v):
         return 0
 
 
-def _to_rate(v):
+def _to_rate_api(v):
+    """订单利润 API 的比率字段已是小数（如 0.4119 = 41.19%）。"""
+    if v is None or v == "":
+        return None
     try:
-        return float(v)
+        return float(str(v).strip().replace(",", "").replace("%", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_msku(msku):
+    """A 列 MSKU 与领星 seller_sku（可能带 -FBA）对齐。"""
+    k = _msku_key(msku)
+    if k.endswith("-FBA"):
+        return k[:-4]
+    return k
+
+
+def _to_money(v):
+    if v is None or v == "":
+        return 0.0
+    try:
+        return float(str(v).replace(",", "").replace("$", "").strip())
     except (TypeError, ValueError):
         return 0.0
+
+
+def _msku_key(msku):
+    return (msku or "").strip().upper()
+
+
+def _profit_map_get(rate_map, msku):
+    if not msku:
+        return None
+    key = _normalize_msku(msku)
+    return rate_map.get(key)
 
 
 def _lock_qty(item):
@@ -452,71 +457,149 @@ def _lock_qty(item):
     return lock
 
 
+def _fba_stock_qty(amazon_quantity_info):
+    """J 列 FBA在库 = 补货建议 amazon_quantity_valid（FBA库存）。"""
+    return _to_num(amazon_quantity_info.get("amazon_quantity_valid"))
+
+
+def _fba_transit_qty(amazon_quantity_info):
+    """K 列 FBA在途 = 补货建议 amazon_quantity_shipping。"""
+    return _to_num(amazon_quantity_info.get("amazon_quantity_shipping"))
+
+
+def _merge_restock_row(result, msku, aq, si):
+    j = _fba_stock_qty(aq)
+    k = _fba_transit_qty(aq)
+    row = {
+        "j": j,
+        "k": k,
+        "l": j + k,
+        "m": _to_num(si.get("sales_total_7")),
+        "n": _to_num(si.get("sales_total_14")),
+        "o": _to_num(si.get("sales_total_30")),
+        "p": _to_num(si.get("sales_total_60")),
+    }
+    if msku not in result:
+        result[msku] = row
+        return
+    prev = result[msku]
+    for key in row:
+        prev[key] = prev[key] + row[key]
+
+
 def _index_restock(items):
     result = {}
     for item in items:
         basic = item.get("basic_info", {})
-        msku = ""
         mfn_list = basic.get("msku_fnsku_list", [])
-        if mfn_list:
-            msku = mfn_list[0].get("msku", "")
+        msku = mfn_list[0].get("msku", "") if mfn_list else ""
         if not msku:
             continue
-
         aq = item.get("amazon_quantity_info", {})
-        sc = item.get("scm_quantity_info", {})
         si = item.get("sales_info", {})
-
-        total_stock = (
-            _to_num(aq.get("amazon_quantity_valid"))
-            + _to_num(aq.get("amazon_quantity_shipping"))
-            + _to_num(sc.get("sc_quantity_local_valid"))
-            + _to_num(sc.get("sc_quantity_local_qc"))
-            + _to_num(sc.get("sc_quantity_purchase_shipping"))
-            + _to_num(sc.get("sc_quantity_local_shipping"))
-            + _to_num(sc.get("sc_quantity_purchase_plan"))
-            + _to_num(sc.get("sc_quantity_oversea_valid"))
-            + _to_num(sc.get("sc_quantity_oversea_shipping"))
-        )
-
-        result[msku] = {
-            "j": _to_num(aq.get("afn_fulfillable_quantity")),
-            "l": total_stock,
-            "m": _to_num(si.get("sales_total_7")),
-            "n": _to_num(si.get("sales_total_14")),
-            "o": _to_num(si.get("sales_total_30")),
-            "p": _to_num(si.get("sales_total_60")),
-        }
+        _merge_restock_row(result, msku, aq, si)
     return result
 
 
-def _index_profit(items):
-    result = {}
+def _profit_item_msku(item):
+    pl = item.get("price_list") or []
+    for p in pl:
+        sk = p.get("seller_sku")
+        if sk:
+            return _normalize_msku(sk)
+    return ""
+
+
+def _index_order_profit_30d(items):
+    """按领星 seller_sku 汇总；key 与 A 列 MSKU 对齐（去掉 -FBA 后缀）。"""
+    acc = {}
     for item in items:
-        pl = item.get("price_list", [])
-        msku = pl[0].get("seller_sku", "") if pl else ""
-        if not msku:
+        key = _profit_item_msku(item)
+        if not key:
             continue
-        rate = _to_rate(item.get("gross_margin"))
-        if msku in result:
-            result[msku] = (result[msku] + rate) / 2
+        amt = _to_money(item.get("amount"))
+        profit = _to_money(item.get("gross_profit"))
+        spend_abs = abs(_to_money(item.get("spend")))
+        gm = _to_rate_api(item.get("gross_margin"))
+        sr = _to_rate_api(item.get("spend_rate"))
+
+        bucket = acc.setdefault(
+            key,
+            {
+                "amount": 0.0,
+                "margin_w": 0.0,
+                "ad_w": 0.0,
+                "rows": 0,
+                "single_margin": None,
+                "single_ad": None,
+            },
+        )
+        bucket["rows"] += 1
+        if bucket["rows"] == 1:
+            bucket["single_margin"] = gm
+            bucket["single_ad"] = sr
         else:
-            result[msku] = rate
-    return result
+            bucket["single_margin"] = None
+            bucket["single_ad"] = None
+
+        bucket["amount"] += amt
+        if amt > 0:
+            if gm is not None:
+                bucket["margin_w"] += gm * amt
+            else:
+                bucket["margin_w"] += profit
+            if sr is not None:
+                bucket["ad_w"] += sr * amt
+            else:
+                bucket["ad_w"] += spend_abs
+
+    margin_map = {}
+    ad_map = {}
+    for key, b in acc.items():
+        amt = b["amount"]
+        if amt <= 0:
+            margin_map[key] = None
+            ad_map[key] = None
+            continue
+        if b["rows"] == 1 and b["single_margin"] is not None:
+            margin_map[key] = b["single_margin"]
+        else:
+            margin_map[key] = b["margin_w"] / amt
+        if b["rows"] == 1 and b["single_ad"] is not None:
+            ad_map[key] = abs(b["single_ad"])
+        else:
+            ad_map[key] = b["ad_w"] / amt
+    return margin_map, ad_map
 
 
 def _index_profit_refund(items):
-    result = {}
+    """90 天退款率：优先 API 字段 refund_amount_rate，按销售额加权。"""
+    acc = {}
     for item in items:
-        pl = item.get("price_list", [])
-        msku = pl[0].get("seller_sku", "") if pl else ""
-        if not msku:
+        key = _profit_item_msku(item)
+        if not key:
             continue
-        rate = _to_rate(item.get("refund_amount_rate"))
-        if msku in result:
-            result[msku] = (result[msku] + rate) / 2
+        amt = _to_money(item.get("amount"))
+        rr = _to_rate_api(item.get("refund_amount_rate"))
+        bucket = acc.setdefault(
+            key, {"amount": 0.0, "refund_w": 0.0, "refund_amt": 0.0, "has_rate": False}
+        )
+        bucket["amount"] += amt
+        if rr is not None and amt > 0:
+            bucket["refund_w"] += rr * amt
+            bucket["has_rate"] = True
         else:
-            result[msku] = rate
+            bucket["refund_amt"] += _to_money(item.get("refund_amount"))
+
+    result = {}
+    for key, b in acc.items():
+        if b["amount"] > 0:
+            if b["has_rate"]:
+                result[key] = b["refund_w"] / b["amount"]
+            else:
+                result[key] = b["refund_amt"] / b["amount"]
+        else:
+            result[key] = None
     return result
 
 

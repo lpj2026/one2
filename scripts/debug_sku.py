@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from services.excel_filler import _to_num
 from services.lingxing_client import (
     make_client,
     resolve_amazon_sids,
@@ -64,9 +65,11 @@ async def main():
         aq = item.get("amazon_quantity_info", {})
         sc = item.get("scm_quantity_info", {})
         si = item.get("sales_info", {})
-        print("afn_fulfillable (在售 J):", aq.get("afn_fulfillable_quantity"))
-        print("amazon_quantity_valid:", aq.get("amazon_quantity_valid"))
-        print("amazon_quantity_shipping:", aq.get("amazon_quantity_shipping"))
+        j = _to_num(aq.get("amazon_quantity_valid"))
+        k = _to_num(aq.get("amazon_quantity_shipping"))
+        print("J FBA在库 (amazon_quantity_valid):", j)
+        print("K FBA在途 (amazon_quantity_shipping):", k)
+        print("L 总库存 (J+K):", j + k)
         print("sc local/oversea:", {k: sc.get(k) for k in sc if "quantity" in k})
         print("sales 7/14/30/60:", si.get("sales_total_7"), si.get("sales_total_14"),
               si.get("sales_total_30"), si.get("sales_total_60"))
@@ -79,6 +82,7 @@ async def main():
         sk = pl[0].get("seller_sku") if pl else ""
         if sk and sk.upper() == MSKU.upper():
             print("gross_margin (D利润率):", item.get("gross_margin"))
+            print("spend_rate (广告费率):", item.get("spend_rate"))
             print("refund_amount_rate:", item.get("refund_amount_rate"))
 
     print("\n=== 订单利润 90天 ===")

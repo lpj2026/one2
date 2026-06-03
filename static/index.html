@@ -32,11 +32,11 @@
 <body>
 <div class="container">
     <h1>补货表自动填充</h1>
-    <p class="subtitle">上传 Excel，自动调用领星 API 填充 D-P 列</p>
+    <p class="subtitle">只需 Seller SKU + 仓库 SKU，自动填充领星数据</p>
 
     <div class="info">
-        上传前请确保 Sheet1 的 <code>A</code> <code>B</code> <code>C</code> <code>F</code> 列已填写。<br>
-        系统将填充 <code>D-P</code>（及 <code>K</code> 在途）；<code>Q-X</code> 保留您模板里的公式（如安全库存、补货量）。下载后用 WPS/Excel 打开，若数字空白请按 <code>F9</code> 重算；若有黄色「更新链接」提示请点更新。
+        上传 <code>.xlsx</code>，Sheet1 只需填写 <code>Seller SKU</code>、<code>仓库SKU</code>（有表头从第 2 行起填 SKU）。<br>
+        系统按您表头识别领星数据列并写入；<strong>公式列不会改动</strong>，由您自己的 Excel 公式计算。仅两列时会在右侧自动追加领星数据列（不含公式列）。
     </div>
 
     <div class="drop-zone" id="drop-zone">

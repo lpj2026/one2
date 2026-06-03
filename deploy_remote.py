@@ -113,19 +113,21 @@ def main():
     cmd = (
         f"cd {REMOTE_DIR} && "
         "pip3 install -r requirements-py36.txt -q 2>/dev/null; "
-        "pkill -f 'python3 app.py' 2>/dev/null || true; sleep 2; "
-        "nohup python3 app.py >> app.log 2>&1 </dev/null & disown; sleep 5; "
-        "pgrep -af 'python3 app.py' | head -1; "
-        "curl -s -o /dev/null -w 'http:%{{http_code}}' http://127.0.0.1:8000/; echo"
+        "sed -i 's/\\r$//' scripts/start_server.sh 2>/dev/null; "
+        "chmod +x scripts/start_server.sh 2>/dev/null; "
+        "bash scripts/start_server.sh"
     )
     print("restart service...")
     stdin, stdout, stderr = client.exec_command(cmd, timeout=120)
+    exit_status = stdout.channel.recv_exit_status()
     out = stdout.read().decode(errors="replace")
     err = stderr.read().decode(errors="replace")
-    if out:
-        print(out)
-    if err:
-        print("stderr:", err)
+    if out.strip():
+        print(out.rstrip())
+    if err.strip():
+        print("stderr:", err.rstrip())
+    if exit_status != 0:
+        print("restart exit code:", exit_status)
 
     client.close()
     print("DONE http://%s:8000" % HOST)
